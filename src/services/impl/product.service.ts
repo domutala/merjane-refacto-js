@@ -1,8 +1,11 @@
+
 import {type Cradle} from '@fastify/awilix';
 import {eq} from 'drizzle-orm';
 import {type INotificationService} from '../notifications.port.js';
 import {products, type Product} from '@/db/schema.js';
 import {type Database} from '@/db/type.js';
+
+const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export class ProductService {
 	private readonly ns: INotificationService;
@@ -13,36 +16,114 @@ export class ProductService {
 		this.db = db;
 	}
 
-	public async notifyDelay(leadTime: number, p: Product): Promise<void> {
-		p.leadTime = leadTime;
-		await this.db.update(products).set(p).where(eq(products.id, p.id));
-		this.ns.sendDelayNotification(leadTime, p.name);
+	public async notifyDelay(
+		leadTime: number,
+		product: Product,
+	): Promise<void> {
+		await this.db
+			.update(products)
+			.set({leadTime})
+			.where(eq(products.id, product.id));
+
+		this.ns.sendDelayNotification(leadTime, product.name);
 	}
 
-	public async handleSeasonalProduct(p: Product): Promise<void> {
-		const currentDate = new Date();
-		const d = 1000 * 60 * 60 * 24;
-		if (new Date(currentDate.getTime() + (p.leadTime * d)) > p.seasonEndDate!) {
-			this.ns.sendOutOfStockNotification(p.name);
-			p.available = 0;
-			await this.db.update(products).set(p).where(eq(products.id, p.id));
-		} else if (p.seasonStartDate! > currentDate) {
-			this.ns.sendOutOfStockNotification(p.name);
-			await this.db.update(products).set(p).where(eq(products.id, p.id));
-		} else {
-			await this.notifyDelay(p.leadTime, p);
+	public async processProduct(product: Product): Promise<void> {
+		switch (product.type) {
+			case 'NORMAL': {
+				await this.handleNormalProduct(product);
+				break;
+			}
+
+			case 'SEASONAL': {
+				await this.handleSeasonalProduct(product);
+				break;
+			}
+
+			case 'EXPIRABLE': {
+				await this.handleExpiredProduct(product);
+				break;
+			}
+
+			default: {
+				throw new Error(`Unsupported product type: ${product.type}`);
+			}
 		}
 	}
 
-	public async handleExpiredProduct(p: Product): Promise<void> {
-		const currentDate = new Date();
-		if (p.available > 0 && p.expiryDate! > currentDate) {
-			p.available -= 1;
-			await this.db.update(products).set(p).where(eq(products.id, p.id));
-		} else {
-			this.ns.sendExpirationNotification(p.name, p.expiryDate!);
-			p.available = 0;
-			await this.db.update(products).set(p).where(eq(products.id, p.id));
+	private async handleNormalProduct(product: Product): Promise<void> {
+		if (product.available > 0) {
+			await this.decreaseStock(product);
+			return;
 		}
+
+		if (product.leadTime > 0) {
+			await this.notifyDelay(product.leadTime, product);
+		}
+	}
+
+	private async handleSeasonalProduct(product: Product): Promise<void> {
+		const currentDate = new Date();
+
+		if (
+			product.available > 0
+            && product.seasonStartDate! < currentDate
+            && product.seasonEndDate! > currentDate
+		) {
+			await this.decreaseStock(product);
+			return;
+		}
+
+		const restockDate = new Date(
+			currentDate.getTime()
+			+ (product.leadTime * MILLISECONDS_PER_DAY),
+		);
+
+		if (restockDate > product.seasonEndDate!) {
+			this.ns.sendOutOfStockNotification(product.name);
+
+			await this.db
+				.update(products)
+				.set({available: 0})
+				.where(eq(products.id, product.id));
+
+			return;
+		}
+
+		if (product.seasonStartDate! > currentDate) {
+			this.ns.sendOutOfStockNotification(product.name);
+			return;
+		}
+
+		await this.notifyDelay(product.leadTime, product);
+	}
+
+	private async handleExpiredProduct(product: Product): Promise<void> {
+		const currentDate = new Date();
+
+		if (product.expiryDate! <= currentDate) {
+			this.ns.sendExpirationNotification(
+				product.name,
+				product.expiryDate!,
+			);
+
+			await this.db
+				.update(products)
+				.set({available: 0})
+				.where(eq(products.id, product.id));
+
+			return;
+		}
+
+		if (product.available > 0) {
+			await this.decreaseStock(product);
+		}
+	}
+
+	private async decreaseStock(product: Product): Promise<void> {
+		await this.db
+			.update(products)
+			.set({available: product.available - 1})
+			.where(eq(products.id, product.id));
 	}
 }
